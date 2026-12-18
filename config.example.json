@@ -1,4 +1,5 @@
 {
   "container_dirs": [],
-  "long_session_mb": 5
+  "long_session_mb": 5,
+  "idle_nudge_minutes": 5
 }

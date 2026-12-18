@@ -8,6 +8,7 @@ AI のコーディングエージェント(**Claude Code・Codex・Antigravity**
 
 - **起動時**: そのフォルダのプロジェクトに引継ぎ書があれば「【現在地】を読んでから始める」、無ければ「最初に作業したターンで雛形から作る」とモデルに伝えます(hook はファイルを作りません。調べものだけのフォルダに空の引継ぎ書を散らさないため)。
 - **毎ターン**: 作業したターンの中で、本体の【現在地】と経過ログの両方へ記録させます(全体の決まり)。
+- **無通信のとき(Claude Code だけ)**: ユーザーから一定時間(既定 5 分)連絡が無ければ、一度だけモデルを起こして、まだ書いていないことを引継ぎ書へ書き足させます。しばらくしてから話しかけると、Claude Code は先に文脈を圧縮することがあり、書けていなかった細部が消えるためです。ユーザーが次に話しかけるまで繰り返しません。
 - **長いセッション**: 記録が一定の大きさ(既定 5MB)を超えたら、引継ぎ書を最新にさせ、別の作業なら新しいセッションを勧めさせます。
 
 引継ぎ書の形:
@@ -52,12 +53,14 @@ hook・雛形・設定の実物は `~/.handoff-hooks/` の1組を3つの道具�
 ```json
 {
   "container_dirs": [],
-  "long_session_mb": 5
+  "long_session_mb": 5,
+  "idle_nudge_minutes": 5
 }
 ```
 
 - `container_dirs`: 中にプロジェクトを並べて置くだけの「入れ物」のフォルダ。配下のフォルダはそれぞれ別のプロジェクトとして扱い、入れ物の引継ぎ書へ寄せません(入れ物そのもので起動したときだけ、入れ物を1つのプロジェクトとします)。`python install.py --container-dir D:\work` でも足せます。
 - `long_session_mb`: 長いセッションの通知を出す記録の大きさ。
+- `idle_nudge_minutes`: 無通信の通知までの分(小数可。最大 60。`0` で止める)。Claude Code が圧縮を始めるまでの時間は公開されていないので、短めにしてあります。
 
 ## 中身
 
@@ -67,6 +70,7 @@ hook・雛形・設定の実物は `~/.handoff-hooks/` の1組を3つの道具�
 | `hooks/handoff_paths.py` | プロジェクトのフォルダと引継ぎ書の場所の決め方。道具ごとの入力・出力の形の違い |
 | `hooks/handoff_bootstrap.py` | 起動時(SessionStart)の案内 |
 | `hooks/session_age_hint.py` | 長いセッションの通知(Claude Code・Codex は UserPromptSubmit と Stop、Antigravity は PreInvocation の各ターン最初の1回) |
+| `hooks/idle_flush.py` | 無通信の通知(Claude Code だけ)。Stop に `asyncRewake` で登録し、裏で待って、ユーザーの発言も次のターンも無ければ終了コード 2 でモデルを起こす。UserPromptSubmit で発言を記録して待ちを止める。状態は `~/.handoff-hooks/state/` |
 | `templates/handoff/` | 本体と経過ログの雛形 |
 | `config/*.hooks.json` | 各道具へ登録する hook(`{PYTHON}`・`{HOOKS}` は install.py が置き換える) |
 | `install.py` | 入れる・確かめる・外す |
@@ -75,6 +79,7 @@ hook・雛形・設定の実物は `~/.handoff-hooks/` の1組を3つの道具�
 ## 注意
 
 - 決まりと案内は日本語です。
+- 無通信の通知は Claude Code の `asyncRewake`(バックグラウンドで動き、終了コード 2 で待機中のモデルを起こす hook)を使います。Codex・Antigravity には同じ仕組みが無いので入れていません。アプリを閉じている間は動きません。通知1回ごとに1ターン分の使用量がかかります。
 - hook の出力は ASCII のエスケープ(`\uXXXX`)の JSON です。Windows の python の標準出力が cp932 などでも化けません。
 - Antigravity は CLI(`agy`)で確かめています。アプリ版・IDE でも同じ `~/.gemini/config` を読むはずですが、確かめていません。
 - プロジェクトの CLAUDE.md・AGENTS.md・GEMINI.md に引継ぎについての決まりがあれば、そちらが優先されるように書いてあります。

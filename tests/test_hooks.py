@@ -104,6 +104,60 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent, prefix="_tmp-") as t
             rc, out = run("session_age_hint.py", payload_for(tool, fresh, str(big), invocationNum=2), *args, env=env)
             check("agy: 同じターンの2回目以降は黙る", rc == 0 and out is None, out)
 
+    # 無通信の通知(Claude Code の Stop を asyncRewake で)。待ち時間は短くして試す。
+    idle_conf = tmp / "idle-config.json"
+    idle_conf.write_text(json.dumps({"container_dirs": [], "idle_nudge_minutes": 0.05}), encoding="utf-8")
+    ienv = dict(os.environ, HANDOFF_HOOKS_CONFIG=str(idle_conf), HANDOFF_HOOKS_STATE=str(tmp / "state"))
+
+    def idle(mode, cwd, sid="s1", prompt=None, env=ienv):
+        pl = {"cwd": str(cwd), "transcript_path": str(small), "session_id": sid}
+        if prompt is not None:
+            pl["prompt"] = prompt
+        return subprocess.Popen([sys.executable, str(HOOKS / "idle_flush.py"), mode], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+    def finish(proc, pl_cwd, sid="s1", prompt=None):
+        pl = {"cwd": str(pl_cwd), "transcript_path": str(small), "session_id": sid}
+        if prompt is not None:
+            pl["prompt"] = prompt
+        out, err = proc.communicate(json.dumps(pl).encode("utf-8"), timeout=60)
+        return proc.returncode, out, err.decode("utf-8", "replace")
+
+    def idle_run(mode, cwd, sid="s1", prompt=None, env=ienv):
+        return finish(idle(mode, cwd, sid, prompt, env), cwd, sid, prompt)
+
+    import time as _time
+    t0 = _time.time()
+    rc, out, err = idle_run("--stop", project)
+    check("idle: 待って一度だけ起こす(終了コード 2)", rc == 2 and "[引継ぎの書き出し]" in err and str(project / "handoff") in err and out == b"", (rc, err))
+    check("idle: 決めた時間だけ待つ", _time.time() - t0 >= 2.5, _time.time() - t0)
+    t0 = _time.time()
+    rc, _, err = idle_run("--stop", project)
+    check("idle: 通知で起きたターンの終わりは繰り返さない", rc == 0 and err == "" and _time.time() - t0 < 2, (rc, err))
+    rc, _, _ = idle_run("--prompt", project, prompt="[引継ぎの書き出し] ...")
+    rc, _, err = idle_run("--stop", project)
+    check("idle: 通知の文が発言として来ても戻さない", rc == 0 and err == "", (rc, err))
+    rc, _, _ = idle_run("--prompt", project, prompt="next")
+    check("idle: 発言の記録", rc == 0)
+    waiting = idle("--stop", project)
+    waiting.stdin.write(json.dumps({"cwd": str(project), "transcript_path": str(small), "session_id": "s1"}).encode("utf-8"))
+    waiting.stdin.close()
+    _time.sleep(0.5)
+    idle_run("--prompt", project, prompt="hello")
+    waiting.wait(timeout=60)
+    check("idle: 待っている間に話しかけられたら起こさない", waiting.returncode == 0 and waiting.stderr.read() == b"", waiting.returncode)
+    rc, _, err = idle_run("--stop", project)
+    check("idle: 話しかけた後はまた一度起こす", rc == 2 and "[引継ぎの書き出し]" in err, (rc, err))
+    t0 = _time.time()
+    rc, _, err = idle_run("--stop", fresh, sid="s2")
+    check("idle: 引継ぎ書の無いプロジェクトでは黙る", rc == 0 and err == "" and _time.time() - t0 < 2, (rc, err))
+    rc, _, err = idle_run("--stop", Path.home(), sid="s3")
+    check("idle: ホームでは黙る", rc == 0 and err == "", (rc, err))
+    off_conf = tmp / "idle-off.json"
+    off_conf.write_text(json.dumps({"idle_nudge_minutes": 0}), encoding="utf-8")
+    rc, _, err = idle_run("--stop", project, sid="s4", env=dict(ienv, HANDOFF_HOOKS_CONFIG=str(off_conf)))
+    check("idle: 0 なら止める", rc == 0 and err == "", (rc, err))
+
     # install.py を仮のホームで通す(Windows は USERPROFILE、それ以外は HOME がホーム)。
     home = tmp / "home"
     (home / ".claude").mkdir(parents=True)
@@ -129,6 +183,9 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent, prefix="_tmp-") as t
     settings = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
     starts = settings["hooks"]["SessionStart"]
     check("install: Claude の古い登録を入れ替える", len(starts) == 1 and ".handoff-hooks/hooks/handoff_bootstrap.py" in starts[0]["hooks"][0]["command"], starts)
+    stops = [h for g in settings["hooks"]["Stop"] for h in g["hooks"]]
+    check("install: Claude の無通信の通知は asyncRewake", any("idle_flush.py --stop" in h["command"] and h.get("asyncRewake") and h["timeout"] > 3600 for h in stops), stops)
+    check("install: Codex・agy には入れない", "idle_flush" not in (home / ".codex" / "hooks.json").read_text(encoding="utf-8") if (home / ".codex" / "hooks.json").exists() else True)
     check("install: Claude の他の hook・設定は残る", settings["theme"] == "dark" and settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "other-hook", settings)
     agents = (home / ".codex" / "AGENTS.md").read_text(encoding="utf-8")
     check("install: Codex の決まりは他の文の後ろに区画", agents.startswith("自分の決まり\n") and install.BEGIN in agents and install.END in agents, agents[:200])

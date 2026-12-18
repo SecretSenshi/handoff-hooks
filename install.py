@@ -32,7 +32,7 @@ BEGIN = "<!-- handoff-hooks:begin(install.py が入れた区画。直すとき�
 END = "<!-- handoff-hooks:end -->"
 # 区画の探し方: 目印の行の先頭だけで探す(説明文は変えてよい)。古い名前の区画も入れ替える。
 BLOCK_RE = re.compile(r"<!-- (?:claude-)?handoff-hooks:begin.*?<!-- (?:claude-)?handoff-hooks:end -->\n?", re.S)
-OUR_SCRIPTS = ("handoff_bootstrap.py", "session_age_hint.py")
+OUR_SCRIPTS = ("handoff_bootstrap.py", "session_age_hint.py", "idle_flush.py")
 AGY_NAMES = ("handoff-hooks", "claude-handoff-hooks")
 
 TOOLS = {
@@ -174,7 +174,10 @@ def merge_agy(uninstall, check):
 def update_config(container_dirs, check):
     path = INSTALL_DIR / "config.json"
     old = read_text(path)
-    config = json.loads(old) if old else json.loads((REPO / "config.example.json").read_text(encoding="utf-8"))
+    example = json.loads((REPO / "config.example.json").read_text(encoding="utf-8"))
+    config = json.loads(old) if old else example
+    for key, value in example.items():
+        config.setdefault(key, value)  # 後から増えた設定を、既定の値で見える所に足す(今の値は変えない)
     for d in container_dirs:
         d = str(Path(d).expanduser().resolve())
         if d not in config.setdefault("container_dirs", []):

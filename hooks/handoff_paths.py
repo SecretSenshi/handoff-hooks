@@ -29,7 +29,7 @@ TOOLS = {
 
 def load_config():
     """~/.handoff-hooks/config.json。無い・読めないときは既定値。"""
-    config = {"container_dirs": [], "long_session_mb": 5}
+    config = {"container_dirs": [], "long_session_mb": 5, "idle_nudge_minutes": 5}
     try:
         config.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")))
     except (OSError, ValueError):

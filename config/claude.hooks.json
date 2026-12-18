@@ -18,6 +18,11 @@
             "type": "command",
             "command": "{PYTHON} {HOOKS}/session_age_hint.py --tool claude",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "{PYTHON} {HOOKS}/idle_flush.py --prompt",
+            "timeout": 10
           }
         ]
       }
@@ -29,6 +34,12 @@
             "type": "command",
             "command": "{PYTHON} {HOOKS}/session_age_hint.py --tool claude --user",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "{PYTHON} {HOOKS}/idle_flush.py --stop",
+            "timeout": 3660,
+            "asyncRewake": true
           }
         ]
       }
