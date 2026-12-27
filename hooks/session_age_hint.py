@@ -3,14 +3,18 @@
 Reads the hook payload from stdin; prints nothing for short sessions (threshold: config.json `long_session_mb`).
 `--tool codex|agy` switches the payload/output shape (default: Claude Code). For Antigravity it runs as PreInvocation,
 which fires before every model call, so it only speaks on the first call of a turn (invocationNum 0).
-`--user` (Stop hook) prints a message for the user instead of the model.
+`--user` (Stop hook) prints a message for the user instead of the model, and also tells the user (once per session)
+when the handoff itself has grown past config.json `handoff_max_chars` and needs tidying in a fresh session.
 """
 import json
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from handoff_paths import TEMPLATE_DIR, TOOLS, context_output, handoff_paths, load_config, read_payload, tool_from_argv  # noqa: E402
+from handoff_paths import (  # noqa: E402
+    TEMPLATE_DIR, TOOLS, cleanup_state, context_output, handoff_paths, load_config, load_state, max_chars, oversize,
+    read_payload, save_state, state_path, tidy_request, tool_from_argv,
+)
 
 tool = tool_from_argv(sys.argv)
 payload = read_payload(sys.stdin.buffer.read(), tool)
@@ -21,22 +25,45 @@ if tool == "agy" and payload.get("invocationNum", 0) != 0:
 try:
     size = os.path.getsize(payload.get("transcript_path") or "")
 except (OSError, TypeError):
-    sys.exit(0)
+    size = 0
 
 config = load_config()
-if size < float(config.get("long_session_mb", 5)) * 1024 * 1024:
-    sys.exit(0)
-
+is_long = size >= float(config.get("long_session_mb", 5)) * 1024 * 1024
 name = TOOLS[tool]["name"]
 rules = TOOLS[tool]["rules"]
 mb = f"{size / 1024 / 1024:.0f}"
 
+
+def tidy_message():
+    """Tell the user once per session that the handoff has outgrown config.json `handoff_max_chars`."""
+    paths = handoff_paths(payload.get("cwd"), config)
+    count = oversize(paths[1], config) if paths else 0
+    state = state_path(payload, "tidy-")
+    if not count or state is None or load_state(state).get("told"):
+        return None
+    save_state(state, {"told": True})
+    cleanup_state()
+    return (
+        f"引継ぎ書が約{count:,}文字になり、目安の{max_chars(config):,}文字を超えています。棚卸しが必要です。"
+        f"新しいセッションを開いて、次のように頼んでください: {tidy_request(paths[1])}"
+    )
+
+
 if "--user" in sys.argv:
     # Stop hook: shown to the user in the app, no model involved (Codex shows systemMessage as a warning).
-    print(json.dumps({"systemMessage": (
-        f"このセッションは約{mb}MBと長くなっています。"
-        f"新しい機能や別の話題は、新しいセッションで始めると {name} の使用量を節約できます。"
-    )}))
+    messages = []
+    if is_long:
+        messages.append(
+            f"このセッションは約{mb}MBと長くなっています。"
+            f"新しい機能や別の話題は、新しいセッションで始めると {name} の使用量を節約できます。"
+        )
+    messages.append(tidy_message())
+    messages = [m for m in messages if m]
+    if messages:
+        print(json.dumps({"systemMessage": "\n".join(messages)}))
+    sys.exit(0)
+
+if not is_long:
     sys.exit(0)
 
 paths = handoff_paths(payload.get("cwd"), config)

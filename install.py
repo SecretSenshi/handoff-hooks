@@ -105,13 +105,17 @@ def is_ours(group):
 
 
 def merge_event_hooks(events, ours):
-    """{イベント: [まとまり]} から自分の物を外し、ours(None なら外すだけ)を足す。"""
-    for event in list(events):
-        events[event] = [g for g in events[event] if not is_ours(g)]
+    """{イベント: [まとまり]} の自分の物を ours に入れ替える(None なら外すだけ)。
+
+    入れ替えは元の位置で行う: Codex は hook の許可を「イベントの何番目か」で覚えるので、並びが変わると許可が外れる。
+    """
+    ours = ours or {}
+    for event in [*events, *(e for e in ours if e not in events)]:
+        groups = events.get(event, [])
+        at = next((i for i, g in enumerate(groups) if is_ours(g)), len(groups))
+        events[event] = groups[:at] + ours.get(event, []) + [g for g in groups[at:] if not is_ours(g)]
         if not events[event]:
             del events[event]
-    for event, groups in (ours or {}).items():
-        events.setdefault(event, []).extend(groups)
 
 
 def load_json(path):
@@ -164,7 +168,7 @@ def merge_agy(uninstall, check):
     if uninstall and not path.exists():
         return
     data = load_json(path)
-    for name in AGY_NAMES:
+    for name in AGY_NAMES if uninstall else AGY_NAMES[1:]:  # 今の名前の物は、下の update が元の位置で入れ替える
         data.pop(name, None)
     if not uninstall:
         data.update(load_template("agy.hooks.json"))

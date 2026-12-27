@@ -9,64 +9,45 @@
   --prompt  UserPromptSubmit hook。ユーザーが話しかけたことを記録し、待っている --stop を止め、通知を一度だけに戻す。
 
 通知で起きたターンの終わりにも Stop が来るが、通知済みなのですぐ終わる。だから通知はユーザーが次に話しかけるまで1回だけ。
+UserPromptSubmit は、裏の作業の完了の知らせ・別のセッションからの連絡・定期実行など、ユーザーの発言でない入力でも呼ばれる。
+入力の項目では見分けられないので文の先頭で見分け、発言でなければ待ちだけ止めて、通知済みは戻さない。
 引継ぎ書がまだ無いプロジェクト(作業していないセッション)とプロジェクトでない場所では通知しない。
 状態は ~/.handoff-hooks/state/<セッション>.json(7日より古い物は消す)。
 """
-import hashlib
-import json
 import os
+import re
 import sys
 import time
 import uuid
-from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from handoff_paths import BASE_DIR, handoff_paths, load_config, read_payload  # noqa: E402
+from handoff_paths import cleanup_state, handoff_paths, load_config, load_state, read_payload, save_state, state_path  # noqa: E402
 
 MARK = "[引継ぎの書き出し]"
-STATE_DIR = Path(os.environ.get("HANDOFF_HOOKS_STATE") or BASE_DIR / "state")
 MAX_DELAY = 3600  # 秒。登録の timeout(config/claude.hooks.json)より短くしておく
 POLL = 5  # 秒。この間隔で、ユーザーの発言や次のターンが来ていないか見る
 
-
-def state_path(payload):
-    key = str(payload.get("session_id") or payload.get("transcript_path") or "")
-    if not key:
-        return None
-    safe = "".join(c for c in key if c.isalnum() or c in "-_")[:80] or hashlib.sha1(key.encode()).hexdigest()
-    return STATE_DIR / f"{safe}.json"
-
-
-def load(path):
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+# ユーザーの発言でない入力の先頭(2026-12 に Claude Code の会話の記録で見た形)。知らない形は発言とみなす(通知が1回増えるだけ)。
+AUTO_PREFIXES = (
+    MARK,  # この通知そのもの
+    "<task-notification", "<scheduled-task", "<side-sessions-event", "<ci-monitor-event",
+    "<cross-session-message", "<agent-message", "Another Claude session sent a message", "[SYSTEM NOTIFICATION",
+)
+REMINDERS = re.compile(r"\A(?:\s*<system-reminder\b[^>]*>.*?</system-reminder[^>]*>)+", re.S)
 
 
-def save(path, data):
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def cleanup():
-    cutoff = time.time() - 7 * 86400
-    try:
-        for p in STATE_DIR.iterdir():
-            if p.stat().st_mtime < cutoff:
-                p.unlink()
-    except OSError:
-        pass
+def is_user_prompt(prompt):
+    """ユーザーが話しかけた入力か。道具が発言の前に付ける <system-reminder> は飛ばして見る。"""
+    text = REMINDERS.sub("", prompt).strip()
+    if not text:
+        return not prompt.strip()  # 前置きだけなら発言ではない。もともと空(画像だけ等)なら発言とみなす
+    return not text.startswith(AUTO_PREFIXES)
 
 
 def on_prompt(payload, path):
-    if MARK in str(payload.get("prompt", "")):
-        return  # 通知そのものがユーザーの発言として届く形でも、通知済みを戻さない(繰り返さない)
-    save(path, {"gen": uuid.uuid4().hex, "nudged": False})
-    cleanup()
+    nudged = False if is_user_prompt(str(payload.get("prompt") or "")) else bool(load_state(path).get("nudged"))
+    save_state(path, {"gen": uuid.uuid4().hex, "nudged": nudged})
+    cleanup_state()
 
 
 def on_stop(payload, path, config):
@@ -79,21 +60,21 @@ def on_stop(payload, path, config):
     paths = handoff_paths(payload.get("cwd"), config)
     if paths is None or not paths[1].exists():
         return 0
-    state = load(path)
+    state = load_state(path)
     if state.get("nudged"):
         return 0  # 通知で起きたターンの終わり。ユーザーが話しかけるまで繰り返さない
     gen = uuid.uuid4().hex
-    save(path, {"gen": gen, "nudged": False})
+    save_state(path, {"gen": gen, "nudged": False})
 
     deadline = time.time() + min(minutes * 60, MAX_DELAY)
     while time.time() < deadline:
         time.sleep(max(0.0, min(POLL, deadline - time.time())))
-        if load(path).get("gen") != gen:
+        if load_state(path).get("gen") != gen:
             return 0  # ユーザーが話しかけたか、次のターンが終わった(後の --stop が引き継ぐ)
-    state = load(path)
+    state = load_state(path)
     if state.get("gen") != gen or state.get("nudged"):
         return 0
-    save(path, {"gen": gen, "nudged": True})
+    save_state(path, {"gen": gen, "nudged": True})
 
     _, handoff, log = paths
     shown = f"{minutes:g}"

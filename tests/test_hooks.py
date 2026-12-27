@@ -2,6 +2,7 @@
 install.py を仮のホームへ入れ・入れ直し・外して、他の設定が残ることも確かめる。
 
 使い方: python tests/test_hooks.py(このリポジトリの hooks/ を使う。本物のホームには書かない)
+UnicodeEncodeError(cp932 等)で止まるときは hook の故障ではなく環境の文字コードの違い。PYTHONUTF8=1 を付けて動かし直す(README「テストが文字コードで止まるとき」)。
 """
 import json
 import os
@@ -14,6 +15,8 @@ REPO = Path(__file__).resolve().parent.parent
 HOOKS = REPO / "hooks"
 sys.path.insert(0, str(REPO))
 import install  # noqa: E402
+
+os.environ.pop("CLAUDE_PROJECT_DIR", None)  # Claude Code の中から動かしても、テストの cwd を使わせる
 
 failures = []
 
@@ -104,6 +107,41 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent, prefix="_tmp-") as t
             rc, out = run("session_age_hint.py", payload_for(tool, fresh, str(big), invocationNum=2), *args, env=env)
             check("agy: 同じターンの2回目以降は黙る", rc == 0 and out is None, out)
 
+    # 引継ぎ書の大きさ(棚卸しの案内)
+    large = tmp / "large-project"
+    (large / "handoff").mkdir(parents=True)
+    body = large / "handoff" / "ORCHESTRATOR-HANDOFF.md"
+    size_conf = tmp / "size-config.json"
+    size_conf.write_text(json.dumps({"handoff_max_chars": 100}), encoding="utf-8")
+    senv = dict(os.environ, HANDOFF_HOOKS_CONFIG=str(size_conf), HANDOFF_HOOKS_STATE=str(tmp / "size-state"))
+    for tool in ("claude", "codex", "agy"):
+        args = ["--tool", tool]
+        body.write_text("あ" * 100, encoding="utf-8")  # 300 バイト。バイト数ではなく文字数で数える
+        rc, out = run("handoff_bootstrap.py", payload_for(tool, large), *args, env=senv)
+        check(f"{tool}: 目安ちょうどなら棚卸しを言わない", rc == 0 and "[棚卸し]" not in context_of(tool, out), out)
+        body.write_text("あ" * 101, encoding="utf-8")
+        rc, out = run("handoff_bootstrap.py", payload_for(tool, large), *args, env=senv)
+        ctx = context_of(tool, out)
+        check(f"{tool}: 目安を超えたら棚卸しを案内", rc == 0 and "[引継ぎ書]" in ctx and "[棚卸し]" in ctx and "tidy.md" in ctx and str(body) in ctx, out)
+        if tool == "agy":
+            continue
+        rc, out = run("handoff_bootstrap.py", payload_for(tool, large, source="compact"), *args, env=senv)
+        check(f"{tool}: 圧縮の後は棚卸しを繰り返さない", rc == 0 and "[引継ぎ書]" in context_of(tool, out) and "[棚卸し]" not in context_of(tool, out), out)
+        stop = {**payload_for(tool, large, str(small)), "session_id": f"size-{tool}"}
+        rc, out = run("session_age_hint.py", stop, *args, "--user", env=senv)
+        check(f"{tool}: 棚卸しをユーザーに表示", rc == 0 and out and "棚卸し" in out["systemMessage"] and str(body) in out["systemMessage"], out)
+        rc, out = run("session_age_hint.py", stop, *args, "--user", env=senv)
+        check(f"{tool}: 表示は1セッションに1回", rc == 0 and out is None, out)
+        rc, out = run("session_age_hint.py", {**stop, "transcript_path": str(big), "session_id": f"both-{tool}"}, *args, "--user", env=senv)
+        check(f"{tool}: 長いセッションと棚卸しを一緒に表示", rc == 0 and "MB" in out["systemMessage"] and "棚卸し" in out["systemMessage"], out)
+    size_conf.write_text(json.dumps({"handoff_max_chars": 0}), encoding="utf-8")
+    rc, out = run("handoff_bootstrap.py", payload_for("claude", large), env=senv)
+    check("棚卸し: 0 なら止める", rc == 0 and "[棚卸し]" not in context_of("claude", out), out)
+    rc, out = run("handoff_bootstrap.py", payload_for("claude", fresh), env=dict(env, CLAUDE_PROJECT_DIR=str(project)))
+    check("claude: cd した後も、始めたフォルダの引継ぎ書を使う", rc == 0 and str(project / "handoff") in context_of("claude", out), out)
+    rc, out = run("handoff_bootstrap.py", payload_for("codex", fresh), "--tool", "codex", env=dict(env, CLAUDE_PROJECT_DIR=str(project)))
+    check("codex: Claude Code の変数は使わない", rc == 0 and str(fresh) in context_of("codex", out), out)
+
     # 無通信の通知(Claude Code の Stop を asyncRewake で)。待ち時間は短くして試す。
     idle_conf = tmp / "idle-config.json"
     idle_conf.write_text(json.dumps({"container_dirs": [], "idle_nudge_minutes": 0.05}), encoding="utf-8")
@@ -148,6 +186,30 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent, prefix="_tmp-") as t
     check("idle: 待っている間に話しかけられたら起こさない", waiting.returncode == 0 and waiting.stderr.read() == b"", waiting.returncode)
     rc, _, err = idle_run("--stop", project)
     check("idle: 話しかけた後はまた一度起こす", rc == 2 and "[引継ぎの書き出し]" in err, (rc, err))
+    reminder = "<system-reminder>\n道具の前置き\n</system-reminder>\n"
+    for label, text in {
+        "裏の作業の完了": "<task-notification>\n<task-id>x</task-id>\n</task-notification>",
+        "起こした子のセッションの区切り": reminder + "<side-sessions-event>x</side-sessions-event>",
+        "別のセッションの連絡": "Another Claude session sent a message:\n<cross-session-message from=\"x\">x</cross-session-message>",
+        "定期実行": "<scheduled-task name=\"x\">x</scheduled-task>",
+        "前置きだけ": reminder,
+    }.items():
+        idle_run("--prompt", project, prompt=text)
+        rc, _, err = idle_run("--stop", project)
+        check(f"idle: {label}の知らせでは2回目を出さない", rc == 0 and err == "", (rc, err))
+    waiting = idle("--stop", project, sid="s5")
+    waiting.stdin.write(json.dumps({"cwd": str(project), "transcript_path": str(small), "session_id": "s5"}).encode("utf-8"))
+    waiting.stdin.close()
+    _time.sleep(0.5)
+    idle_run("--prompt", project, sid="s5", prompt="<task-notification>x</task-notification>")
+    waiting.wait(timeout=60)
+    check("idle: 待っている間に知らせでターンが始まったら、その待ちは止める", waiting.returncode == 0, waiting.returncode)
+    rc, _, err = idle_run("--stop", project, sid="s5")
+    check("idle: まだ通知していなければ、知らせのターンの後に1回出す", rc == 2, (rc, err))
+    for label, text in {"前置きの付いた発言": reminder + "続けて", "通知の文を引用した発言": "これは何? [引継ぎの書き出し] ..."}.items():
+        idle_run("--prompt", project, prompt=text)
+        rc, _, err = idle_run("--stop", project)
+        check(f"idle: {label}は話しかけたと数える", rc == 2, (rc, err))
     t0 = _time.time()
     rc, _, err = idle_run("--stop", fresh, sid="s2")
     check("idle: 引継ぎ書の無いプロジェクトでは黙る", rc == 0 and err == "" and _time.time() - t0 < 2, (rc, err))
@@ -195,8 +257,8 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent, prefix="_tmp-") as t
     check("install: agy の hook(古い名前は外し、他は残す)", set(agy_hooks) == {"mine", "handoff-hooks"}, agy_hooks)
     check("install: agy の決まり", install.BEGIN in (home / ".gemini" / "config" / "AGENTS.md").read_text(encoding="utf-8"))
     conf = json.loads((home / ".handoff-hooks" / "config.json").read_text(encoding="utf-8"))
-    check("install: config.json に入れ物", str(container.resolve()) in conf["container_dirs"], conf)
-    check("install: hook と雛形を写す", (home / ".handoff-hooks" / "hooks" / "handoff_paths.py").exists() and (home / ".handoff-hooks" / "templates" / "handoff" / "ORCHESTRATOR-HANDOFF.md").exists())
+    check("install: config.json に入れ物と棚卸しの目安", str(container.resolve()) in conf["container_dirs"] and conf["handoff_max_chars"] == 30000, conf)
+    check("install: hook と雛形を写す", (home / ".handoff-hooks" / "hooks" / "handoff_paths.py").exists() and (home / ".handoff-hooks" / "templates" / "handoff" / "ORCHESTRATOR-HANDOFF.md").exists() and (home / ".handoff-hooks" / "rules" / "tidy.md").exists())
     check("install: 変える前の写しを残す", any(p.name.startswith("settings.json.bak-handoff-hooks-") for p in (home / ".claude").iterdir()))
 
     if os.name == "nt":
@@ -222,6 +284,18 @@ old = "前書き\n\n<!-- claude-handoff-hooks:begin(古い説明) -->\n## 古い
 merged = install.merge_rules(old, block, "t")
 check("rules: 古い名前の区画を入れ替える", "古い節" not in merged and "新しい決まり" in merged and "前書き" in merged and "後書き" in merged, merged)
 check("rules: 2回目は変わらない", install.merge_rules(merged, block, "t") == merged)
+
+# hook の登録は元の位置で入れ替える(Codex の許可は並びの番号で覚えられる)
+def group(command):
+    return {"hooks": [{"type": "command", "command": command}]}
+
+
+events = {"Stop": [group("a"), group("x/session_age_hint.py --old"), group("b")], "Other": [group("c")]}
+install.merge_event_hooks(events, {"Stop": [group("x/session_age_hint.py --new")], "SessionStart": [group("x/handoff_bootstrap.py")]})
+check("hooks: 他の hook との並びを変えない", [g["hooks"][0]["command"] for g in events["Stop"]] == ["a", "x/session_age_hint.py --new", "b"]
+      and list(events) == ["Stop", "Other", "SessionStart"], events)
+install.merge_event_hooks(events, None)
+check("hooks: 外すと他の hook だけ残る", events == {"Stop": [group("a"), group("b")], "Other": [group("c")]}, events)
 
 print(f"\n{'失敗 ' + str(len(failures)) + ' 件' if failures else 'すべて通った'}")
 sys.exit(1 if failures else 0)

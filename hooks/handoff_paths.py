@@ -4,13 +4,17 @@ handoff_bootstrap.py(起動時の案内)と session_age_hint.py(長いセッシ�
 規則は rules/handoff.md(install.py が各道具の全体の指示ファイルへ写す)と同じにしておくこと。片方だけ変えると、案内と決まりが食い違う。
 道具(Claude Code・Codex・Antigravity)ごとの違いは、入力と出力の形と、全体の決まりの置き場だけで、ここに集める。
 """
+import hashlib
 import json
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent  # インストール先(~/.handoff-hooks)またはリポジトリ
 TEMPLATE_DIR = BASE_DIR / "templates" / "handoff"
+TIDY_PATH = BASE_DIR / "rules" / "tidy.md"  # 棚卸しの手順
+STATE_DIR = Path(os.environ.get("HANDOFF_HOOKS_STATE") or BASE_DIR / "state")  # セッションごとの小さな記録
 CONFIG_PATH = Path(os.environ.get("HANDOFF_HOOKS_CONFIG") or BASE_DIR / "config.json")
 
 # 上へたどったとき、ここにあればプロジェクトのフォルダとみなす印。
@@ -29,7 +33,7 @@ TOOLS = {
 
 def load_config():
     """~/.handoff-hooks/config.json。無い・読めないときは既定値。"""
-    config = {"container_dirs": [], "long_session_mb": 5, "idle_nudge_minutes": 5}
+    config = {"container_dirs": [], "long_session_mb": 5, "idle_nudge_minutes": 5, "handoff_max_chars": 30000}
     try:
         config.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")))
     except (OSError, ValueError):
@@ -74,6 +78,66 @@ def handoff_paths(cwd, config=None):
     return root, root / "handoff" / "ORCHESTRATOR-HANDOFF.md", root / "handoff" / "log" / f"ORCH-LOG-{month}.md"
 
 
+def max_chars(config):
+    """引継ぎ書の本体の大きさの目安(文字数)。config.json の handoff_max_chars。0 なら見ない。"""
+    try:
+        return int(config.get("handoff_max_chars", 30000))
+    except (TypeError, ValueError):
+        return 30000
+
+
+def oversize(handoff, config):
+    """引継ぎ書の本体が目安を超えていれば文字数、超えていなければ 0。"""
+    limit = max_chars(config)
+    if limit <= 0:
+        return 0
+    try:
+        count = len(handoff.read_text(encoding="utf-8-sig", errors="replace"))
+    except OSError:
+        return 0
+    return count if count > limit else 0
+
+
+def tidy_request(handoff):
+    """棚卸し専用の新しいセッションでの、最初の頼み方。"""
+    return f"引継ぎ書 {handoff} の棚卸しをしてください。手順は {TIDY_PATH} にあります。"
+
+
+def state_path(payload, prefix=""):
+    """セッションごとの記録のファイル。セッションが分からなければ None。"""
+    key = str(payload.get("session_id") or payload.get("transcript_path") or "")
+    if not key:
+        return None
+    safe = "".join(c for c in key if c.isalnum() or c in "-_")[:80] or hashlib.sha1(key.encode()).hexdigest()
+    return STATE_DIR / f"{prefix}{safe}.json"
+
+
+def load_state(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(path, data):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def cleanup_state():
+    """7日より古い記録を消す。"""
+    cutoff = time.time() - 7 * 86400
+    try:
+        for p in STATE_DIR.iterdir():
+            if p.stat().st_mtime < cutoff:
+                p.unlink()
+    except OSError:
+        pass
+
+
 def tool_from_argv(argv):
     """--tool claude|codex|agy(無ければ claude)。"""
     if "--tool" in argv:
@@ -98,6 +162,12 @@ def read_payload(stdin_bytes, tool):
         workspaces = payload.get("workspacePaths") or []
         payload.setdefault("cwd", workspaces[0] if workspaces else None)
         payload.setdefault("transcript_path", payload.get("transcriptPath"))
+    elif tool == "claude":
+        # Claude Code の cwd は、モデルが cd すると移る。セッションを始めたフォルダは CLAUDE_PROJECT_DIR に入っているので、
+        # あればそちらを使う(途中から別のプロジェクトの引継ぎ書を案内しないため)。
+        started = os.environ.get("CLAUDE_PROJECT_DIR")
+        if started and os.path.isdir(started):
+            payload["cwd"] = started
     return payload
 
 
